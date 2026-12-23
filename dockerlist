@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+
+echo "🐳 Docker Web Services"
+echo "================================"
+
+docker ps --format '{{.Names}}' |
+while read -r name; do
+
+    ports=$(docker inspect "$name" \
+        --format '{{range $p, $b := .NetworkSettings.Ports}}{{range $b}}{{.HostPort}}{{"\n"}}{{end}}{{end}}' \
+        | grep -v '^$' | sort -nu)
+
+    [[ -z "$ports" ]] && continue
+
+    echo ""
+    echo "📦 $name"
+
+    while read -r port; do
+        printf "   🌐 http://localhost:%s\n" "$port"
+    done <<< "$ports"
+
+done
+
+echo ""
+echo "================================"
+echo ""

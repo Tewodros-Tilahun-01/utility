@@ -1,0 +1,122 @@
+#!/bin/bash
+
+set -e
+
+echo "======================================"
+echo "       Wireless Phone Casting"
+echo "======================================"
+echo
+
+# Check dependencies
+if ! command -v adb >/dev/null 2>&1; then
+    echo "ERROR: adb is not installed."
+    exit 1
+fi
+
+if ! command -v scrcpy >/dev/null 2>&1; then
+    echo "ERROR: scrcpy is not installed."
+    exit 1
+fi
+
+# Find USB device
+echo "Please connect your phone via USB."
+echo "Make sure USB Debugging is enabled."
+
+echo
+adb kill-server
+adb start-server
+
+echo
+echo "Checking for USB device..."
+
+USB_SERIAL=$(adb devices | awk 'NR>1 && $2=="device" && $1 !~ /:/ {print $1; exit}')
+
+if [ -z "$USB_SERIAL" ]; then
+    echo "ERROR: No USB Android device found."
+    exit 1
+fi
+
+echo "Detected USB device: $USB_SERIAL"
+
+echo
+echo "Setting up wireless ADB on port 5555..."
+
+adb -s "$USB_SERIAL" tcpip 5555
+
+sleep 2
+
+# Get phone IP automatically from ADB
+PHONE_IP=$(adb -s "$USB_SERIAL" shell ip route 2>/dev/null \
+    | grep -oE 'src [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' \
+    | head -1 \
+    | awk '{print $2}')
+
+if [ -z "$PHONE_IP" ]; then
+    echo
+    echo "Could not automatically detect phone IP."
+    echo "Please enter it manually:"
+    read -r PHONE_IP
+fi
+
+if [ -z "$PHONE_IP" ]; then
+    echo "ERROR: No phone IP provided. Exiting."
+    exit 1
+fi
+
+echo
+echo "Detected phone IP: $PHONE_IP"
+
+echo
+echo "Connecting to $PHONE_IP:5555..."
+
+adb connect "$PHONE_IP:5555"
+
+sleep 2
+
+if ! adb devices | grep -q "$PHONE_IP:5555.*device"; then
+    echo
+    echo "ERROR: Could not connect to wireless ADB."
+    exit 1
+fi
+
+echo
+echo "======================================"
+echo " Wireless ADB connection successful!"
+echo "======================================"
+
+echo
+echo "You can now disconnect the USB cable."
+echo
+
+# Ask whether to turn off the physical phone screen
+read -r -p "Turn off phone screen while mirroring? [y/n]: " SCREEN_OFF
+
+# Configure scrcpy arguments
+case "$SCREEN_OFF" in
+    [Yy]|[Yy][Ee][Ss])
+        SCRCPY_ARGS=(-s "$PHONE_IP:5555" -S)
+        echo "Physical phone screen will be turned off."
+        ;;
+    [Nn]|[Nn][Oo])
+        SCRCPY_ARGS=(-s "$PHONE_IP:5555")
+        echo "Physical phone screen will remain on."
+        ;;
+    *)
+        echo
+        echo "ERROR: Invalid choice. Enter y or n. Exiting."
+        exit 1
+        ;;
+esac
+
+echo
+echo "Starting scrcpy..."
+
+scrcpy "${SCRCPY_ARGS[@]}"
+
+# Disconnect wireless ADB when scrcpy closes
+echo
+echo "Disconnecting wireless ADB..."
+
+adb disconnect "$PHONE_IP:5555" >/dev/null 2>&1 || true
+
+echo "Done."

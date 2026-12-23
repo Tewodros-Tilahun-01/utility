@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+#
+# t3ctl - deterministic start/stop control for the t3 server running
+#         under the swarmagent user. Run this as teddy (it sudo's internally).
+#
+# Usage:
+#   t3ctl start [project_dir]
+#   t3ctl stop
+#   t3ctl restart [project_dir]
+#   t3ctl status
+#
+# project_dir, if given, is passed straight through to `t3 <project_dir>`
+# so the server opens that folder instead of swarmagent's home directory.
+# It must be a path swarmagent itself can read and traverse - a folder
+# under another user's home (e.g. /home/teddy/...) usually isn't, since
+# home directories are commonly locked to mode 750. See check_access().
+#
+# How it avoids guesswork:
+#   - On start, it captures the exact PID of the process it launched and
+#     writes it to a PID file owned by swarmagent.
+#   - On stop, it reads that exact PID back and signals only that PID.
+#     It never greps process lists or matches on command name.
+#   - If the PID file exists but that PID is no longer alive (stale file
+#     left over from a crash/reboot), it says so and cleans up rather
+#     than silently doing nothing or killing the wrong thing.
+
+set -euo pipefail
+
+RUN_AS="swarmagent"
+PIDFILE="/home/${RUN_AS}/.t3.pid"
+LOGFILE="/home/${RUN_AS}/t3.log"
+T3_URL="http://127.0.0.1:3773/"
+
+# Best-effort: open the UI in a browser as whoever is running this script
+# (you, teddy) - NOT as swarmagent, since that account has no GUI session
+# to display a browser window in. Never fails the script if there's no
+# desktop to open a browser in (e.g. over plain SSH).
+open_browser() {
+    local opener=""
+    if command -v xdg-open >/dev/null 2>&1; then
+        opener="xdg-open"
+    elif command -v open >/dev/null 2>&1; then
+        opener="open"
+    fi
+
+    if [ -n "$opener" ]; then
+        "$opener" "$T3_URL" >/dev/null 2>&1 &
+        disown
+        echo "Opened $T3_URL in your browser."
+    else
+        echo "No browser opener found here - open $T3_URL manually."
+    fi
+}
+
+require_sudo() {
+    if ! sudo -n true 2>/dev/null; then
+        echo "This needs sudo privileges to act as ${RUN_AS}." >&2
+    fi
+}
+
+is_running() {
+    # Returns 0 (true) if the pidfile exists and that exact PID is alive.
+    sudo -u "$RUN_AS" bash -c "
+        if [ -f '$PIDFILE' ]; then
+            pid=\$(cat '$PIDFILE')
+            if [ -n \"\$pid\" ] && kill -0 \"\$pid\" 2>/dev/null; then
+                exit 0
+            fi
+        fi
+        exit 1
+    "
+}
+
+# Checks whether swarmagent can actually read + traverse into the given
+# directory. This catches the common case up front (a folder under
+# /home/someoneelse/... that's locked to that user) instead of letting
+# t3 fail silently or with a confusing permissions error in its log.
+check_access() {
+    local dir="$1"
+    if sudo -u "$RUN_AS" test -r "$dir" -a -x "$dir" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+cmd_status() {
+    if is_running; then
+        pid=$(sudo -u "$RUN_AS" cat "$PIDFILE")
+        echo "t3 is running (pid $pid)"
+    else
+        echo "t3 is not running"
+    fi
+}
+
+cmd_start() {
+    local project_dir="${1:-}"
+
+    if is_running; then
+        pid=$(sudo -u "$RUN_AS" cat "$PIDFILE")
+        echo "t3 is already running (pid $pid) - not starting another instance."
+        if [ -n "$project_dir" ]; then
+            echo "To open a different folder on an already-running server, use:"
+            echo "  sudo -u $RUN_AS -i t3 project add '$project_dir'"
+        fi
+        open_browser
+        return 0
+    fi
+
+    if [ -n "$project_dir" ]; then
+        if ! check_access "$project_dir"; then
+            echo "ERROR: '$RUN_AS' cannot read/traverse '$project_dir'." >&2
+            echo "This is almost always a permissions issue, not a t3 issue - a folder" >&2
+            echo "under another user's home directory is usually locked (mode 750) to" >&2
+            echo "that user. Fix options:" >&2
+            echo "  1) Copy/move the project somewhere swarmagent owns, e.g.:" >&2
+            echo "       sudo -u $RUN_AS mkdir -p ~$RUN_AS/projects" >&2
+            echo "       cp -r '$project_dir' ~$RUN_AS/projects/" >&2
+            echo "  2) Or grant swarmagent access via ACL without changing ownership:" >&2
+            echo "       sudo setfacl -R -m u:$RUN_AS:rx '$project_dir'" >&2
+            echo "       sudo setfacl -m u:$RUN_AS:x \$(dirname '$project_dir')  # and each parent dir" >&2
+            exit 1
+        fi
+    fi
+
+    # Clean up a stale pidfile if one exists but the process is dead.
+    sudo -u "$RUN_AS" bash -c "[ -f '$PIDFILE' ] && rm -f '$PIDFILE'" || true
+
+    local quoted_target=""
+    if [ -n "$project_dir" ]; then
+        printf -v quoted_target '%q' "$project_dir"
+    fi
+
+    echo "Starting t3 as $RUN_AS${project_dir:+ on $project_dir}..."
+    sudo -u "$RUN_AS" bash -c "
+        export HOME=/home/${RUN_AS}
+        export PATH=\"\$HOME/.local/bin:\$PATH\"
+        export XDG_RUNTIME_DIR=\"/run/user/\$(id -u)\"
+        mkdir -p \"\$XDG_RUNTIME_DIR\" 2>/dev/null || true
+        cd \"\$HOME\"
+        nohup t3 $quoted_target > '$LOGFILE' 2>&1 &
+        echo \$! > '$PIDFILE'
+    "
+    sleep 1
+    if is_running; then
+        pid=$(sudo -u "$RUN_AS" cat "$PIDFILE")
+        echo "t3 started (pid $pid). Logs: $LOGFILE"
+        open_browser
+    else
+        echo "t3 failed to stay running. Check $LOGFILE for errors." >&2
+        exit 1
+    fi
+}
+
+cmd_stop() {
+    if ! is_running; then
+        echo "t3 is not running (no live PID on record)."
+        # Remove a stale pidfile if present, so status stays accurate.
+        sudo -u "$RUN_AS" bash -c "rm -f '$PIDFILE'" || true
+        return 0
+    fi
+
+    pid=$(sudo -u "$RUN_AS" cat "$PIDFILE")
+    echo "Stopping t3 (pid $pid)..."
+    sudo -u "$RUN_AS" kill "$pid" 2>/dev/null || true
+
+    # Give it a few seconds to exit cleanly, then force if needed.
+    for _ in 1 2 3 4 5; do
+        if ! sudo -u "$RUN_AS" bash -c "kill -0 $pid 2>/dev/null"; then
+            break
+        fi
+        sleep 1
+    done
+
+    if sudo -u "$RUN_AS" bash -c "kill -0 $pid 2>/dev/null"; then
+        echo "Still alive after 5s, sending SIGKILL..."
+        sudo -u "$RUN_AS" kill -9 "$pid" 2>/dev/null || true
+    fi
+
+    sudo -u "$RUN_AS" bash -c "rm -f '$PIDFILE'"
+    echo "t3 stopped."
+}
+
+case "${1:-}" in
+    start)   require_sudo; cmd_start "${2:-}" ;;
+    stop)    require_sudo; cmd_stop ;;
+    restart) require_sudo; cmd_stop; cmd_start "${2:-}" ;;
+    status)  require_sudo; cmd_status ;;
+    open)    open_browser ;;
+    *)
+        echo "Usage: $0 {start [project_dir]|stop|restart [project_dir]|status|open}" >&2
+        exit 1
+        ;;
+esac

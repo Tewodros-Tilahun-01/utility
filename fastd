@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+
+set -e
+
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+    echo "Usage: fastd <URL> [filename]"
+    exit 1
+fi
+
+url="$1"
+output="${2:-}"
+download_dir="$HOME/Downloads"
+
+if ! command -v aria2c >/dev/null 2>&1; then
+    echo "Error: aria2c is not installed."
+    echo "Install it with: sudo apt install aria2"
+    exit 1
+fi
+
+# Convert Google Drive sharing URLs to direct-download URLs.
+if [[ "$url" =~ drive\.google\.com/file/d/([^/?]+) ]]; then
+    file_id="${BASH_REMATCH[1]}"
+    url="https://drive.usercontent.google.com/download?id=${file_id}&confirm=t"
+elif [[ "$url" =~ drive\.google\.com/open\?id=([^&]+) ]]; then
+    file_id="${BASH_REMATCH[1]}"
+    url="https://drive.usercontent.google.com/download?id=${file_id}&confirm=t"
+fi
+
+mkdir -p "$download_dir"
+
+args=(-c -x 8 -s 8 -k 1M -d "$download_dir")
+
+if [[ -n "$output" ]]; then
+    args+=(-o "$output")
+fi
+
+echo "Download directory: $download_dir"
+echo "Downloading: $url"
+
+aria2c "${args[@]}" "$url"
